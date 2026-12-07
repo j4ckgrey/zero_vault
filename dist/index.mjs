@@ -644,6 +644,24 @@ var init_log2 = __esm({
 });
 
 // ../zero_forge/src/filter.ts
+function titleWords(title) {
+  return title.toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/&/g, " and ").replace(/['’]/g, "").split(/[^a-z0-9]+/).filter((w) => w && !TITLE_NOISE.has(w) && !/^(19|20)\d\d$/.test(w));
+}
+function isOtherShow(parsedTitle, wanted) {
+  if (!parsedTitle || !wanted) return false;
+  const got = titleWords(parsedTitle);
+  const want = titleWords(wanted);
+  if (!got.length || !want.length) return false;
+  if (got.length === want.length) {
+    const diff = got.filter((w, i) => w !== want[i]).length;
+    return want.length >= 3 && diff === 1;
+  }
+  return got.length > want.length && want.every((w, i) => got[i] === w);
+}
+function applyTitleGate(streams, title) {
+  if (!title) return streams;
+  return streams.filter((s) => !isOtherShow(s.parsedTitle, title));
+}
 function applyFilters(streams, prefs) {
   return streams.filter((s) => matchesPrefs(s, prefs));
 }
@@ -739,9 +757,770 @@ function parseStreamPrefs(row) {
     bingePinScope: scope
   };
 }
+var TITLE_NOISE;
 var init_filter = __esm({
   "../zero_forge/src/filter.ts"() {
     "use strict";
+    TITLE_NOISE = /* @__PURE__ */ new Set(["the", "a", "an", "and", "us", "uk", "au", "nz", "ca"]);
+  }
+});
+
+// ../zero_forge/src/formatter.ts
+function renderHdr(s, mode) {
+  const tags = [];
+  if (s.hdrFlags & HDR_FLAG_HDR10_PLUS2) tags.push("HDR10+");
+  else if (s.hdrFlags & HDR_FLAG_HDR102) tags.push("HDR");
+  if (s.hdrFlags & HDR_FLAG_DV2) tags.push("DV");
+  if (s.hdrFlags & HDR_FLAG_HLG2) tags.push("HLG");
+  if (tags.length === 0) return "";
+  if (mode === "emoji") {
+    return tags.map((t) => t === "DV" ? "\u{1F31F} DV" : t.startsWith("HDR") ? `\u{1F308} ${t}` : t === "HLG" ? "\u{1F3A8} HLG" : t).join(" ");
+  }
+  if (mode === "bracket") return tags.map((t) => `[${t}]`).join("");
+  return tags.join(" \xB7 ");
+}
+function renderAudio(s) {
+  if (!s.audioCodec) return "";
+  const map = {
+    truehd: "TrueHD",
+    "dts-hd": "DTS-HD",
+    dts: "DTS",
+    eac3: "EAC3",
+    ac3: "AC3",
+    aac: "AAC",
+    opus: "Opus",
+    flac: "FLAC",
+    mp3: "MP3"
+  };
+  return map[s.audioCodec] ?? s.audioCodec.toUpperCase();
+}
+function renderSeasonEpisode(s, mode) {
+  if (s.seasons.length === 0 && s.episodes.length === 0) return "";
+  const ss = s.seasons[0];
+  const ee = s.episodes[0];
+  if (ss == null && ee == null) return "";
+  if (mode === "full") {
+    const sPart2 = ss != null ? `S${String(ss).padStart(2, "0")}` : "";
+    const ePart2 = ee != null ? `E${String(ee).padStart(2, "0")}` : "";
+    return `${sPart2}${ePart2}`;
+  }
+  if (mode === "short") {
+    if (ss != null && ee != null) return `${ss}x${String(ee).padStart(2, "0")}`;
+    if (ee != null) return `Ep ${ee}`;
+    return `S${ss}`;
+  }
+  const sPart = ss != null ? `s${String(ss).padStart(2, "0")}` : "";
+  const ePart = ee != null ? `e${String(ee).padStart(2, "0")}` : "";
+  return [sPart, ePart].filter(Boolean).join("\xB7");
+}
+function renderPack(s, mode) {
+  if (!s.seasonPack) return "";
+  if (mode === "emoji") return "\u{1F4E6} Pack";
+  if (mode === "short") {
+    if (s.seasons.length === 1) return `[S${String(s.seasons[0]).padStart(2, "0")} Pack]`;
+    if (s.seasons.length > 1) {
+      const a = String(s.seasons[0]).padStart(2, "0");
+      const b = String(s.seasons[s.seasons.length - 1]).padStart(2, "0");
+      return `[S${a}-S${b} Pack]`;
+    }
+    if (s.episodes.length > 5) return `[${s.episodes.length}-Ep Batch]`;
+    return "[Pack]";
+  }
+  return "[Pack]";
+}
+function extractFilename(s) {
+  const text = `${s.description ?? ""}
+${s.rawTitle ?? ""}`;
+  for (const line of text.split(/[\r\n]/)) {
+    const t = line.trim();
+    if (/\.(mkv|mp4|avi|m4v|ts|webm)$/i.test(t)) return t;
+  }
+  return s.rawTitle ?? "";
+}
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  return `${value.toFixed(value >= 100 ? 0 : value >= 10 ? 1 : 2)} ${units[unit]}`;
+}
+function formatBytesCompact(bytes) {
+  return formatBytes(bytes).replace(" ", "").replace("KB", "K").replace("MB", "M").replace("GB", "G").replace("TB", "T");
+}
+function langToFlag(code) {
+  return FLAG_MAP[code.toLowerCase()] ?? code.toUpperCase();
+}
+function listCategoryStyles() {
+  return Object.keys(CATEGORY_STYLES).map((category) => ({
+    category,
+    styles: CATEGORY_STYLES[category].map(({ id, label }) => ({ id, label }))
+  }));
+}
+function renderRow(row, s, ctx) {
+  const parts = [];
+  for (const block of row.blocks) {
+    const styleDef = CATEGORY_STYLES[block.category]?.find((d) => d.id === block.style);
+    if (!styleDef) continue;
+    const chunk = styleDef.render(s, ctx);
+    if (chunk) parts.push(chunk);
+  }
+  const sep = row.separator || " ";
+  return parts.join(sep);
+}
+function formatStream(s, cfg, ctx = {}) {
+  const title = renderRow(cfg.title, s, ctx);
+  const subtitle = cfg.subtitle.map((row) => renderRow(row, s, ctx)).filter(Boolean).join("\n");
+  return { title, subtitle };
+}
+function parseFormatterConfig(raw) {
+  if (!raw || typeof raw !== "object") return DEFAULT_FORMATTER_CONFIG;
+  const obj = raw;
+  const validRow = (row) => {
+    if (!row || typeof row !== "object") return null;
+    const r = row;
+    if (!Array.isArray(r.blocks)) return null;
+    const blocks = [];
+    for (const b of r.blocks.slice(0, 20)) {
+      if (!b || typeof b !== "object") continue;
+      const { category, style } = b;
+      if (typeof category !== "string" || typeof style !== "string") continue;
+      const cat = CATEGORY_STYLES[category];
+      if (!cat) continue;
+      if (!cat.find((s) => s.id === style)) continue;
+      blocks.push({ category, style });
+    }
+    return { blocks, separator: typeof r.separator === "string" ? r.separator : " " };
+  };
+  const title = validRow(obj.title) ?? DEFAULT_FORMATTER_CONFIG.title;
+  const subtitleRaw = Array.isArray(obj.subtitle) ? obj.subtitle.slice(0, 8) : [];
+  const subtitle = subtitleRaw.map(validRow).filter((r) => !!r);
+  if (subtitle.length === 0) return DEFAULT_FORMATTER_CONFIG;
+  return { title, subtitle };
+}
+var RES_MAP_NAMES, RES_MAP_EMOJI, CATEGORY_STYLES, HDR_FLAG_HDR102, HDR_FLAG_DV2, HDR_FLAG_HDR10_PLUS2, HDR_FLAG_HLG2, FLAG_MAP, DEFAULT_FORMATTER_CONFIG, PRESET_MINIMAL, PRESET_PRISM, PRESETS;
+var init_formatter = __esm({
+  "../zero_forge/src/formatter.ts"() {
+    "use strict";
+    RES_MAP_NAMES = {
+      "2160p": "4K",
+      "1080p": "FHD",
+      "720p": "HD",
+      "480p": "SD",
+      "unknown": ""
+    };
+    RES_MAP_EMOJI = {
+      "2160p": "\u{1F525} 4K",
+      "1080p": "\u{1F680} FHD",
+      "720p": "\u{1F4BF} HD",
+      "480p": "\u{1F4FA} SD",
+      "unknown": ""
+    };
+    CATEGORY_STYLES = {
+      title: [
+        {
+          id: "plain",
+          label: "Plain (Dune Part Two)",
+          render: (s) => s.parsedTitle ?? ""
+        },
+        {
+          id: "withYear",
+          label: "With year (Dune Part Two (2024))",
+          render: (s) => {
+            if (!s.parsedTitle) return "";
+            return s.parsedYear ? `${s.parsedTitle} (${s.parsedYear})` : s.parsedTitle;
+          }
+        },
+        {
+          id: "withEdition",
+          label: "With edition (Dune\u2026 \xB7 Director's Cut)",
+          render: (s) => {
+            if (!s.parsedTitle) return "";
+            return s.editions.length > 0 ? `${s.parsedTitle} \xB7 ${s.editions.join(" \xB7 ")}` : s.parsedTitle;
+          }
+        },
+        {
+          id: "full",
+          label: "Full (Dune Part Two (2024) \xB7 Director's Cut)",
+          render: (s) => {
+            if (!s.parsedTitle) return "";
+            const yearPart = s.parsedYear ? ` (${s.parsedYear})` : "";
+            const editionPart = s.editions.length > 0 ? ` \xB7 ${s.editions.join(" \xB7 ")}` : "";
+            return `${s.parsedTitle}${yearPart}${editionPart}`;
+          }
+        },
+        {
+          id: "emoji",
+          label: "Emoji (\u{1F3AC} Dune Part Two)",
+          render: (s) => s.parsedTitle ? `\u{1F3AC} ${s.parsedTitle}` : ""
+        }
+      ],
+      edition: [
+        {
+          id: "text",
+          label: "Text (Director's Cut)",
+          render: (s) => s.editions.join(" \xB7 ")
+        },
+        {
+          id: "bracket",
+          label: "Bracket ([Director's Cut])",
+          render: (s) => s.editions.length > 0 ? s.editions.map((e) => `[${e}]`).join("") : ""
+        },
+        {
+          id: "emoji",
+          label: "Emoji (\u{1F3AC} Director's Cut)",
+          render: (s) => s.editions.length > 0 ? `\u{1F3AC} ${s.editions.join(" \xB7 ")}` : ""
+        }
+      ],
+      resolution: [
+        {
+          id: "numbers",
+          label: "Numbers (2160p / 1080p)",
+          render: (s) => s.resolution !== "unknown" ? s.resolution : ""
+        },
+        {
+          id: "names",
+          label: "Names (4K / FHD / HD)",
+          render: (s) => RES_MAP_NAMES[s.resolution] ?? ""
+        },
+        {
+          id: "emoji",
+          label: "Emoji (\u{1F525} 4K)",
+          render: (s) => RES_MAP_EMOJI[s.resolution] ?? ""
+        }
+      ],
+      quality: [
+        {
+          id: "full",
+          label: "Full (BluRay Remux)",
+          render: (s) => s.sourceTag ?? ""
+        },
+        {
+          id: "short",
+          label: "Short (BR / RMX / WEB)",
+          render: (s) => {
+            if (!s.sourceTag) return "";
+            const map = {
+              BluRay: "BR",
+              Remux: "RMX",
+              "WEB-DL": "WEB",
+              WEBRip: "WRP",
+              HDTV: "HDTV",
+              DVDRip: "DVD",
+              CAM: "CAM",
+              TS: "TS"
+            };
+            return map[s.sourceTag] ?? s.sourceTag;
+          }
+        },
+        {
+          id: "tagged",
+          label: "Tagged ([BluRay])",
+          render: (s) => s.sourceTag ? `[${s.sourceTag}]` : ""
+        }
+      ],
+      hdr: [
+        {
+          id: "emoji",
+          label: "Emoji (\u{1F308} HDR / \u{1F31F} DV)",
+          render: (s) => renderHdr(s, "emoji")
+        },
+        {
+          id: "text",
+          label: "Text (HDR \xB7 DV)",
+          render: (s) => renderHdr(s, "text")
+        },
+        {
+          id: "bracket",
+          label: "Bracket ([HDR][DV])",
+          render: (s) => renderHdr(s, "bracket")
+        }
+      ],
+      codec: [
+        {
+          id: "modern",
+          label: "Modern (HEVC / AVC)",
+          render: (s) => {
+            if (!s.codec) return "";
+            const map = { h265: "HEVC", h264: "AVC", av1: "AV1", vp9: "VP9", mpeg2: "MPEG-2" };
+            return map[s.codec] ?? s.codec;
+          }
+        },
+        {
+          id: "encoder",
+          label: "Encoder (x265 / x264)",
+          render: (s) => {
+            if (!s.codec) return "";
+            const map = { h265: "x265", h264: "x264", av1: "AV1", vp9: "VP9", mpeg2: "MPEG-2" };
+            return map[s.codec] ?? s.codec;
+          }
+        },
+        {
+          id: "emoji",
+          label: "Emoji (\u{1F39E}\uFE0F HEVC)",
+          render: (s) => {
+            if (!s.codec) return "";
+            const map = { h265: "HEVC", h264: "AVC", av1: "AV1", vp9: "VP9", mpeg2: "MPEG-2" };
+            return `\u{1F39E}\uFE0F ${map[s.codec] ?? s.codec}`;
+          }
+        }
+      ],
+      audio: [
+        {
+          id: "text",
+          label: "Text (Atmos / DTS-HD)",
+          render: (s) => renderAudio(s)
+        },
+        {
+          id: "emoji",
+          label: "Emoji (\u{1F3A7} Atmos)",
+          render: (s) => {
+            const v = renderAudio(s);
+            return v ? `\u{1F3A7} ${v}` : "";
+          }
+        }
+      ],
+      channels: [
+        {
+          id: "number",
+          label: "Number (5.1 / 7.1)",
+          render: (s) => s.audioChannels ?? ""
+        },
+        {
+          id: "emoji",
+          label: "Emoji (\u{1F50A} 5.1)",
+          render: (s) => s.audioChannels ? `\u{1F50A} ${s.audioChannels}` : ""
+        }
+      ],
+      languages: [
+        {
+          id: "flags",
+          label: "Flags (\u{1F1FA}\u{1F1F8} \u{1F1EA}\u{1F1F8})",
+          render: (s) => s.languages.map(langToFlag).filter(Boolean).join(" ")
+        },
+        {
+          id: "codes",
+          label: "Codes (EN \xB7 ES)",
+          render: (s) => s.languages.map((l) => l.toUpperCase()).join(" \xB7 ")
+        },
+        {
+          id: "compact",
+          label: "Compact (\u{1F310} 3 langs)",
+          render: (s) => s.languages.length > 0 ? `\u{1F310} ${s.languages.length} lang${s.languages.length > 1 ? "s" : ""}` : ""
+        }
+      ],
+      sourceType: [
+        {
+          id: "emoji",
+          label: "Emoji (\u26A1 Debrid / \u{1F331} P2P)",
+          render: (s, ctx) => {
+            if (s.url?.startsWith("magnet:") || s.infoHash) {
+              if (s.assumedCached) return ctx.debridTag ? `\u2754 ${ctx.debridTag}` : "\u2754";
+              if (!s.cachedOnDebrid) return "\u{1F331}";
+              return ctx.debridTag ? `\u26A1 ${ctx.debridTag}` : "\u26A1";
+            }
+            if (s.nzbId) return "\u{1F4F0}";
+            return s.url ? "\u{1F4BB}" : "";
+          }
+        },
+        {
+          id: "text",
+          label: "Text ([Debrid] / [P2P])",
+          render: (s, ctx) => {
+            if (s.infoHash) {
+              if (s.assumedCached) return ctx.debridTag ? `[${ctx.debridTag}?]` : "[Debrid?]";
+              if (!s.cachedOnDebrid) return "[P2P]";
+              return ctx.debridTag ? `[${ctx.debridTag}]` : "[Debrid]";
+            }
+            if (s.nzbId) return "[Usenet]";
+            return s.url ? "[Web]" : "";
+          }
+        }
+      ],
+      cache: [
+        {
+          id: "emoji",
+          label: "Emoji (\u26A1 / \u2754 / \u23F3)",
+          render: (s, ctx) => {
+            if (!s.resolverId) return "";
+            if (s.assumedCached) return ctx.debridTag ? `\u2754 ${ctx.debridTag}` : "\u2754";
+            if (!s.cachedOnDebrid) return "\u23F3";
+            return ctx.debridTag ? `\u26A1 ${ctx.debridTag}` : "\u26A1";
+          }
+        },
+        {
+          id: "text",
+          // Stremio-style: "[RD+]" = verified cached, "[RD?]" = assumed (provider
+          // can't verify), "[RD ⏳]" = needs download. Shows which debrid + status.
+          label: "Text ([RD+] / [RD?] / [Download])",
+          render: (s, ctx) => {
+            if (!s.resolverId) return "";
+            if (s.assumedCached) return ctx.debridTag ? `[${ctx.debridTag}?]` : "[Cache?]";
+            if (s.cachedOnDebrid) return ctx.debridTag ? `[${ctx.debridTag}+]` : "[Cached]";
+            return ctx.debridTag ? `[${ctx.debridTag} \u23F3]` : "[Download]";
+          }
+        },
+        {
+          id: "name",
+          label: "Provider name (Real-Debrid)",
+          render: (s, ctx) => {
+            if (!s.resolverId || !ctx.debridName) return "";
+            if (s.assumedCached) return `${ctx.debridName} (unverified)`;
+            return s.cachedOnDebrid ? ctx.debridName : `${ctx.debridName} (download)`;
+          }
+        }
+      ],
+      size: [
+        {
+          id: "smart",
+          label: "Smart (4.5 GB)",
+          render: (s) => s.sizeBytes ? formatBytes(s.sizeBytes) : ""
+        },
+        {
+          id: "emoji",
+          label: "Emoji (\u{1F4E6} 4.5 GB)",
+          render: (s) => s.sizeBytes ? `\u{1F4E6} ${formatBytes(s.sizeBytes)}` : ""
+        },
+        {
+          id: "compact",
+          label: "Compact (4.5G)",
+          render: (s) => s.sizeBytes ? formatBytesCompact(s.sizeBytes) : ""
+        }
+      ],
+      seeders: [
+        {
+          id: "number",
+          label: "Number (245)",
+          render: (s) => s.seeders != null ? String(s.seeders) : ""
+        },
+        {
+          id: "emoji",
+          label: "Emoji (\u{1F464} 245)",
+          render: (s) => s.seeders != null ? `\u{1F464} ${s.seeders}` : ""
+        }
+      ],
+      releaseGroup: [
+        {
+          id: "text",
+          label: "Text (FLUX)",
+          render: (s) => s.releaseGroup ?? ""
+        },
+        {
+          id: "bracket",
+          label: "Bracket ([FLUX])",
+          render: (s) => s.releaseGroup ? `[${s.releaseGroup}]` : ""
+        },
+        {
+          id: "tagged",
+          label: "Tagged (\u{1F3F7}\uFE0F FLUX)",
+          render: (s) => s.releaseGroup ? `\u{1F3F7}\uFE0F ${s.releaseGroup}` : ""
+        }
+      ],
+      seasonEpisode: [
+        {
+          id: "full",
+          label: "Full (S01E05)",
+          render: (s) => renderSeasonEpisode(s, "full")
+        },
+        {
+          id: "short",
+          label: "Short (1x05)",
+          render: (s) => renderSeasonEpisode(s, "short")
+        },
+        {
+          id: "compact",
+          label: "Compact (s01\xB7e05)",
+          render: (s) => renderSeasonEpisode(s, "compact")
+        }
+      ],
+      episodeName: [
+        {
+          id: "plain",
+          label: "Plain (Pilot)",
+          render: (_s, ctx) => ctx.episodeName ?? ""
+        },
+        {
+          id: "bracket",
+          label: "Bracket ([Pilot])",
+          render: (_s, ctx) => ctx.episodeName ? `[${ctx.episodeName}]` : ""
+        },
+        {
+          id: "emoji",
+          label: "Emoji (\u{1F3AC} Pilot)",
+          render: (_s, ctx) => ctx.episodeName ? `\u{1F3AC} ${ctx.episodeName}` : ""
+        }
+      ],
+      pack: [
+        {
+          id: "bracket",
+          label: "Bracket ([Pack])",
+          render: (s) => renderPack(s, "bracket")
+        },
+        {
+          id: "emoji",
+          label: "Emoji (\u{1F4E6} Pack)",
+          render: (s) => renderPack(s, "emoji")
+        },
+        {
+          id: "short",
+          label: "Short ([S1 Pack])",
+          render: (s) => renderPack(s, "short")
+        }
+      ],
+      addon: [
+        {
+          id: "name",
+          label: "Name (Comet)",
+          render: (_s, ctx) => ctx.addonName ?? ""
+        },
+        {
+          id: "bracket",
+          label: "Bracket ([Comet])",
+          render: (_s, ctx) => ctx.addonName ? `[${ctx.addonName}]` : ""
+        },
+        {
+          id: "emoji",
+          label: "Emoji (\u{1F50D} Comet)",
+          render: (_s, ctx) => ctx.addonName ? `\u{1F50D} ${ctx.addonName}` : ""
+        }
+      ],
+      filename: [
+        {
+          id: "full",
+          label: "Full (full filename)",
+          render: (s) => extractFilename(s)
+        },
+        {
+          id: "truncated",
+          label: "Truncated (40 chars)",
+          render: (s) => {
+            const f = extractFilename(s);
+            return f.length > 40 ? f.slice(0, 37) + "\u2026" : f;
+          }
+        },
+        {
+          id: "emoji",
+          label: "Emoji (\u{1F4C1} filename)",
+          render: (s) => {
+            const f = extractFilename(s);
+            return f ? `\u{1F4C1} ${f}` : "";
+          }
+        }
+      ],
+      separator: [
+        { id: "dot", label: "Dot ( \xB7 )", render: () => "\xB7" },
+        { id: "pipe", label: "Pipe ( | )", render: () => "|" },
+        { id: "dash", label: "Dash ( \u2013 )", render: () => "\u2013" },
+        { id: "bullet", label: "Bullet ( \u2022 )", render: () => "\u2022" }
+      ],
+      newline: [{ id: "break", label: "New line", render: () => "\n" }]
+    };
+    HDR_FLAG_HDR102 = 1;
+    HDR_FLAG_DV2 = 2;
+    HDR_FLAG_HDR10_PLUS2 = 4;
+    HDR_FLAG_HLG2 = 8;
+    FLAG_MAP = {
+      en: "\u{1F1FA}\u{1F1F8}",
+      es: "\u{1F1EA}\u{1F1F8}",
+      fr: "\u{1F1EB}\u{1F1F7}",
+      de: "\u{1F1E9}\u{1F1EA}",
+      it: "\u{1F1EE}\u{1F1F9}",
+      pt: "\u{1F1F5}\u{1F1F9}",
+      ru: "\u{1F1F7}\u{1F1FA}",
+      ja: "\u{1F1EF}\u{1F1F5}",
+      ko: "\u{1F1F0}\u{1F1F7}",
+      zh: "\u{1F1E8}\u{1F1F3}",
+      hi: "\u{1F1EE}\u{1F1F3}",
+      ar: "\u{1F1F8}\u{1F1E6}",
+      multi: "\u{1F310}",
+      dual: "\u{1F3AD}"
+    };
+    DEFAULT_FORMATTER_CONFIG = {
+      title: {
+        separator: " ",
+        blocks: [
+          { category: "cache", style: "emoji" },
+          { category: "addon", style: "bracket" },
+          { category: "resolution", style: "names" },
+          { category: "seasonEpisode", style: "short" },
+          { category: "pack", style: "short" }
+        ]
+      },
+      subtitle: [
+        {
+          separator: " \xB7 ",
+          blocks: [{ category: "episodeName", style: "plain" }]
+        },
+        {
+          separator: " \xB7 ",
+          blocks: [
+            { category: "quality", style: "full" },
+            { category: "codec", style: "modern" },
+            { category: "hdr", style: "emoji" }
+          ]
+        },
+        {
+          separator: " \xB7 ",
+          blocks: [
+            { category: "audio", style: "text" },
+            { category: "channels", style: "number" },
+            { category: "languages", style: "flags" }
+          ]
+        },
+        {
+          separator: " \xB7 ",
+          blocks: [
+            { category: "size", style: "emoji" },
+            { category: "seeders", style: "emoji" },
+            { category: "releaseGroup", style: "tagged" }
+          ]
+        }
+      ]
+    };
+    PRESET_MINIMAL = {
+      title: {
+        separator: " ",
+        blocks: [
+          { category: "resolution", style: "names" },
+          { category: "seasonEpisode", style: "short" },
+          { category: "pack", style: "bracket" }
+        ]
+      },
+      subtitle: [
+        {
+          separator: " \xB7 ",
+          blocks: [
+            { category: "episodeName", style: "plain" },
+            { category: "quality", style: "short" },
+            { category: "size", style: "smart" },
+            { category: "languages", style: "codes" }
+          ]
+        }
+      ]
+    };
+    PRESET_PRISM = {
+      title: {
+        separator: " ",
+        blocks: [
+          { category: "resolution", style: "emoji" },
+          { category: "cache", style: "emoji" },
+          { category: "seasonEpisode", style: "short" }
+        ]
+      },
+      subtitle: [
+        {
+          separator: " ",
+          blocks: [
+            { category: "episodeName", style: "emoji" },
+            { category: "quality", style: "tagged" },
+            { category: "hdr", style: "emoji" },
+            { category: "audio", style: "emoji" }
+          ]
+        },
+        {
+          separator: " ",
+          blocks: [
+            { category: "size", style: "emoji" },
+            { category: "seeders", style: "emoji" },
+            { category: "addon", style: "emoji" }
+          ]
+        }
+      ]
+    };
+    PRESETS = {
+      default: DEFAULT_FORMATTER_CONFIG,
+      minimal: PRESET_MINIMAL,
+      prism: PRESET_PRISM
+    };
+  }
+});
+
+// ../zero_forge/src/sources/base.ts
+import { createHash } from "node:crypto";
+function candidateId(sourceId, sourceLocalKey) {
+  return createHash("md5").update(`${sourceId}:${sourceLocalKey}`).digest("hex");
+}
+function redactUrl(url) {
+  let out = url.replace(SECRET_PARAM_RE, "$1\u2022\u2022\u2022");
+  out = out.replace(/\/([A-Za-z0-9]{20,})(?=\/|$)/g, "/\u2022\u2022\u2022");
+  return out;
+}
+function hostLabel(url, label) {
+  if (label) return label;
+  try {
+    return new URL(url).host;
+  } catch {
+    return "source";
+  }
+}
+function describeFetchFailure(err) {
+  if (err instanceof Error) {
+    if (err.name === "AbortError" || err.name === "TimeoutError") return "timed out / aborted";
+    const cause = err.cause;
+    return cause?.code || cause?.message || err.message || err.name;
+  }
+  return String(err);
+}
+function readSourceConfig(row, fallback) {
+  if (!row.config_json) return fallback;
+  try {
+    const parsed = JSON.parse(row.config_json);
+    return { ...fallback, ...parsed };
+  } catch {
+    return fallback;
+  }
+}
+async function loggedFetch(url, opts) {
+  const ac = new AbortController();
+  const t = setTimeout(() => ac.abort(), opts.timeoutMs ?? 2e4);
+  if (opts.signal) {
+    if (opts.signal.aborted) ac.abort();
+    else opts.signal.addEventListener("abort", () => ac.abort(), { once: true });
+  }
+  const label = hostLabel(url, opts.label);
+  try {
+    const res = await fetch(url, { signal: ac.signal, headers: opts.headers });
+    if (!res.ok) {
+      const body = (await res.text().catch(() => "")).slice(0, 200).replace(/\s+/g, " ").trim();
+      logger2.warn(
+        "streams",
+        `Indexer ${label} \u2192 HTTP ${res.status} ${res.statusText} on ${redactUrl(url)}` + (body ? ` \xB7 ${body}` : "")
+      );
+      return null;
+    }
+    return await res.text();
+  } catch (err) {
+    logger2.warn("streams", `Indexer ${label} request failed (${describeFetchFailure(err)}) on ${redactUrl(url)}`);
+    return null;
+  } finally {
+    clearTimeout(t);
+  }
+}
+async function fetchJson(url, opts = {}) {
+  const text = await loggedFetch(url, opts);
+  if (text == null) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    logger2.warn(
+      "streams",
+      `Indexer ${hostLabel(url, opts.label)} returned non-JSON on ${redactUrl(url)} \xB7 ${text.slice(0, 160).replace(/\s+/g, " ").trim()}`
+    );
+    return null;
+  }
+}
+async function fetchText(url, opts = {}) {
+  return loggedFetch(url, opts);
+}
+var SECRET_PARAM_RE;
+var init_base = __esm({
+  "../zero_forge/src/sources/base.ts"() {
+    "use strict";
+    init_log2();
+    SECRET_PARAM_RE = /([?&](?:apikey|api_key|apitoken|token|auth_token|passkey|password|pass|key|secret)=)[^&#]*/gi;
   }
 });
 
@@ -4835,92 +5614,6 @@ var init_parser2 = __esm({
   }
 });
 
-// ../zero_forge/src/sources/base.ts
-import { createHash } from "node:crypto";
-function candidateId(sourceId, sourceLocalKey) {
-  return createHash("md5").update(`${sourceId}:${sourceLocalKey}`).digest("hex");
-}
-function redactUrl(url) {
-  let out = url.replace(SECRET_PARAM_RE, "$1\u2022\u2022\u2022");
-  out = out.replace(/\/([A-Za-z0-9]{20,})(?=\/|$)/g, "/\u2022\u2022\u2022");
-  return out;
-}
-function hostLabel(url, label) {
-  if (label) return label;
-  try {
-    return new URL(url).host;
-  } catch {
-    return "source";
-  }
-}
-function describeFetchFailure(err) {
-  if (err instanceof Error) {
-    if (err.name === "AbortError" || err.name === "TimeoutError") return "timed out / aborted";
-    const cause = err.cause;
-    return cause?.code || cause?.message || err.message || err.name;
-  }
-  return String(err);
-}
-function readSourceConfig(row, fallback) {
-  if (!row.config_json) return fallback;
-  try {
-    const parsed = JSON.parse(row.config_json);
-    return { ...fallback, ...parsed };
-  } catch {
-    return fallback;
-  }
-}
-async function loggedFetch(url, opts) {
-  const ac = new AbortController();
-  const t = setTimeout(() => ac.abort(), opts.timeoutMs ?? 2e4);
-  if (opts.signal) {
-    if (opts.signal.aborted) ac.abort();
-    else opts.signal.addEventListener("abort", () => ac.abort(), { once: true });
-  }
-  const label = hostLabel(url, opts.label);
-  try {
-    const res = await fetch(url, { signal: ac.signal, headers: opts.headers });
-    if (!res.ok) {
-      const body = (await res.text().catch(() => "")).slice(0, 200).replace(/\s+/g, " ").trim();
-      logger2.warn(
-        "streams",
-        `Indexer ${label} \u2192 HTTP ${res.status} ${res.statusText} on ${redactUrl(url)}` + (body ? ` \xB7 ${body}` : "")
-      );
-      return null;
-    }
-    return await res.text();
-  } catch (err) {
-    logger2.warn("streams", `Indexer ${label} request failed (${describeFetchFailure(err)}) on ${redactUrl(url)}`);
-    return null;
-  } finally {
-    clearTimeout(t);
-  }
-}
-async function fetchJson(url, opts = {}) {
-  const text = await loggedFetch(url, opts);
-  if (text == null) return null;
-  try {
-    return JSON.parse(text);
-  } catch {
-    logger2.warn(
-      "streams",
-      `Indexer ${hostLabel(url, opts.label)} returned non-JSON on ${redactUrl(url)} \xB7 ${text.slice(0, 160).replace(/\s+/g, " ").trim()}`
-    );
-    return null;
-  }
-}
-async function fetchText(url, opts = {}) {
-  return loggedFetch(url, opts);
-}
-var SECRET_PARAM_RE;
-var init_base = __esm({
-  "../zero_forge/src/sources/base.ts"() {
-    "use strict";
-    init_log2();
-    SECRET_PARAM_RE = /([?&](?:apikey|api_key|apitoken|token|auth_token|passkey|password|pass|key|secret)=)[^&#]*/gi;
-  }
-});
-
 // ../zero_forge/src/resolvers/base.ts
 var base_exports = {};
 __export(base_exports, {
@@ -7417,6 +8110,35 @@ var init_resolvers = __esm({
   }
 });
 
+// ../zero_forge/src/labels.ts
+function labelLookups(sources, accounts) {
+  return {
+    sourceNameById: new Map(sources.map((r) => [r.id, r.name])),
+    resolverProviderById: new Map(accounts.map((a) => [a.id, a.provider]))
+  };
+}
+function labelStream(facts, formatter, lookups) {
+  const s = facts.stream;
+  const provider = s.resolverId ? lookups.resolverProviderById.get(s.resolverId) : null;
+  const { title, subtitle } = formatStream(s, formatter, {
+    addonName: lookups.sourceNameById.get(s.sourceId) ?? s.sourceType,
+    episodeName: facts.episodeName,
+    debridName: provider ? prettyProvider(provider) : null,
+    debridTag: provider ? providerTag(provider) : null
+  });
+  return {
+    name: title.trim() ? title : s.name,
+    description: subtitle.trim() ? subtitle : s.description ?? null
+  };
+}
+var init_labels = __esm({
+  "../zero_forge/src/labels.ts"() {
+    "use strict";
+    init_formatter();
+    init_resolvers();
+  }
+});
+
 // ../zero_forge/src/sort.ts
 function cacheRank(s) {
   if (s.cachedOnDebrid) return 2;
@@ -8235,699 +8957,6 @@ var init_screen = __esm({
   }
 });
 
-// ../zero_forge/src/formatter.ts
-function renderHdr(s, mode) {
-  const tags = [];
-  if (s.hdrFlags & HDR_FLAG_HDR10_PLUS2) tags.push("HDR10+");
-  else if (s.hdrFlags & HDR_FLAG_HDR102) tags.push("HDR");
-  if (s.hdrFlags & HDR_FLAG_DV2) tags.push("DV");
-  if (s.hdrFlags & HDR_FLAG_HLG2) tags.push("HLG");
-  if (tags.length === 0) return "";
-  if (mode === "emoji") {
-    return tags.map((t) => t === "DV" ? "\u{1F31F} DV" : t.startsWith("HDR") ? `\u{1F308} ${t}` : t === "HLG" ? "\u{1F3A8} HLG" : t).join(" ");
-  }
-  if (mode === "bracket") return tags.map((t) => `[${t}]`).join("");
-  return tags.join(" \xB7 ");
-}
-function renderAudio(s) {
-  if (!s.audioCodec) return "";
-  const map = {
-    truehd: "TrueHD",
-    "dts-hd": "DTS-HD",
-    dts: "DTS",
-    eac3: "EAC3",
-    ac3: "AC3",
-    aac: "AAC",
-    opus: "Opus",
-    flac: "FLAC",
-    mp3: "MP3"
-  };
-  return map[s.audioCodec] ?? s.audioCodec.toUpperCase();
-}
-function renderSeasonEpisode(s, mode) {
-  if (s.seasons.length === 0 && s.episodes.length === 0) return "";
-  const ss = s.seasons[0];
-  const ee = s.episodes[0];
-  if (ss == null && ee == null) return "";
-  if (mode === "full") {
-    const sPart2 = ss != null ? `S${String(ss).padStart(2, "0")}` : "";
-    const ePart2 = ee != null ? `E${String(ee).padStart(2, "0")}` : "";
-    return `${sPart2}${ePart2}`;
-  }
-  if (mode === "short") {
-    if (ss != null && ee != null) return `${ss}x${String(ee).padStart(2, "0")}`;
-    if (ee != null) return `Ep ${ee}`;
-    return `S${ss}`;
-  }
-  const sPart = ss != null ? `s${String(ss).padStart(2, "0")}` : "";
-  const ePart = ee != null ? `e${String(ee).padStart(2, "0")}` : "";
-  return [sPart, ePart].filter(Boolean).join("\xB7");
-}
-function renderPack(s, mode) {
-  if (!s.seasonPack) return "";
-  if (mode === "emoji") return "\u{1F4E6} Pack";
-  if (mode === "short") {
-    if (s.seasons.length === 1) return `[S${String(s.seasons[0]).padStart(2, "0")} Pack]`;
-    if (s.seasons.length > 1) {
-      const a = String(s.seasons[0]).padStart(2, "0");
-      const b = String(s.seasons[s.seasons.length - 1]).padStart(2, "0");
-      return `[S${a}-S${b} Pack]`;
-    }
-    if (s.episodes.length > 5) return `[${s.episodes.length}-Ep Batch]`;
-    return "[Pack]";
-  }
-  return "[Pack]";
-}
-function extractFilename(s) {
-  const text = `${s.description ?? ""}
-${s.rawTitle ?? ""}`;
-  for (const line of text.split(/[\r\n]/)) {
-    const t = line.trim();
-    if (/\.(mkv|mp4|avi|m4v|ts|webm)$/i.test(t)) return t;
-  }
-  return s.rawTitle ?? "";
-}
-function formatBytes(bytes) {
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ["KB", "MB", "GB", "TB"];
-  let value = bytes / 1024;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit++;
-  }
-  return `${value.toFixed(value >= 100 ? 0 : value >= 10 ? 1 : 2)} ${units[unit]}`;
-}
-function formatBytesCompact(bytes) {
-  return formatBytes(bytes).replace(" ", "").replace("KB", "K").replace("MB", "M").replace("GB", "G").replace("TB", "T");
-}
-function langToFlag(code) {
-  return FLAG_MAP[code.toLowerCase()] ?? code.toUpperCase();
-}
-function listCategoryStyles() {
-  return Object.keys(CATEGORY_STYLES).map((category) => ({
-    category,
-    styles: CATEGORY_STYLES[category].map(({ id, label }) => ({ id, label }))
-  }));
-}
-function renderRow(row, s, ctx) {
-  const parts = [];
-  for (const block of row.blocks) {
-    const styleDef = CATEGORY_STYLES[block.category]?.find((d) => d.id === block.style);
-    if (!styleDef) continue;
-    const chunk = styleDef.render(s, ctx);
-    if (chunk) parts.push(chunk);
-  }
-  const sep = row.separator || " ";
-  return parts.join(sep);
-}
-function formatStream(s, cfg, ctx = {}) {
-  const title = renderRow(cfg.title, s, ctx);
-  const subtitle = cfg.subtitle.map((row) => renderRow(row, s, ctx)).filter(Boolean).join("\n");
-  return { title, subtitle };
-}
-function hasAnySeriesContextBlock(cfg) {
-  const rows = [cfg.title, ...cfg.subtitle];
-  return rows.some(
-    (row) => row.blocks.some((block) => block.category === "seasonEpisode" || block.category === "episodeName")
-  );
-}
-function injectDefaultSeriesContext(cfg) {
-  if (hasAnySeriesContextBlock(cfg)) return cfg;
-  const titleBlocks = [
-    ...cfg.title.blocks,
-    { category: "seasonEpisode", style: "short" }
-  ];
-  const subtitle = cfg.subtitle.length > 0 ? cfg.subtitle.map(
-    (row, idx) => idx === 0 ? { ...row, blocks: [{ category: "episodeName", style: "plain" }, ...row.blocks] } : row
-  ) : [{ separator: " \xB7 ", blocks: [{ category: "episodeName", style: "plain" }] }];
-  return {
-    title: { ...cfg.title, blocks: titleBlocks },
-    subtitle
-  };
-}
-function parseFormatterConfig(raw) {
-  if (!raw || typeof raw !== "object") return DEFAULT_FORMATTER_CONFIG;
-  const obj = raw;
-  const validRow = (row) => {
-    if (!row || typeof row !== "object") return null;
-    const r = row;
-    if (!Array.isArray(r.blocks)) return null;
-    const blocks = [];
-    for (const b of r.blocks.slice(0, 20)) {
-      if (!b || typeof b !== "object") continue;
-      const { category, style } = b;
-      if (typeof category !== "string" || typeof style !== "string") continue;
-      const cat = CATEGORY_STYLES[category];
-      if (!cat) continue;
-      if (!cat.find((s) => s.id === style)) continue;
-      blocks.push({ category, style });
-    }
-    return { blocks, separator: typeof r.separator === "string" ? r.separator : " " };
-  };
-  const title = validRow(obj.title) ?? DEFAULT_FORMATTER_CONFIG.title;
-  const subtitleRaw = Array.isArray(obj.subtitle) ? obj.subtitle.slice(0, 8) : [];
-  const subtitle = subtitleRaw.map(validRow).filter((r) => !!r);
-  if (subtitle.length === 0) return DEFAULT_FORMATTER_CONFIG;
-  return injectDefaultSeriesContext({ title, subtitle });
-}
-var RES_MAP_NAMES, RES_MAP_EMOJI, CATEGORY_STYLES, HDR_FLAG_HDR102, HDR_FLAG_DV2, HDR_FLAG_HDR10_PLUS2, HDR_FLAG_HLG2, FLAG_MAP, DEFAULT_FORMATTER_CONFIG, PRESET_MINIMAL, PRESET_PRISM, PRESETS;
-var init_formatter = __esm({
-  "../zero_forge/src/formatter.ts"() {
-    "use strict";
-    RES_MAP_NAMES = {
-      "2160p": "4K",
-      "1080p": "FHD",
-      "720p": "HD",
-      "480p": "SD",
-      "unknown": ""
-    };
-    RES_MAP_EMOJI = {
-      "2160p": "\u{1F525} 4K",
-      "1080p": "\u{1F680} FHD",
-      "720p": "\u{1F4BF} HD",
-      "480p": "\u{1F4FA} SD",
-      "unknown": ""
-    };
-    CATEGORY_STYLES = {
-      title: [
-        {
-          id: "plain",
-          label: "Plain (Dune Part Two)",
-          render: (s) => s.parsedTitle ?? ""
-        },
-        {
-          id: "withYear",
-          label: "With year (Dune Part Two (2024))",
-          render: (s) => {
-            if (!s.parsedTitle) return "";
-            return s.parsedYear ? `${s.parsedTitle} (${s.parsedYear})` : s.parsedTitle;
-          }
-        },
-        {
-          id: "withEdition",
-          label: "With edition (Dune\u2026 \xB7 Director's Cut)",
-          render: (s) => {
-            if (!s.parsedTitle) return "";
-            return s.editions.length > 0 ? `${s.parsedTitle} \xB7 ${s.editions.join(" \xB7 ")}` : s.parsedTitle;
-          }
-        },
-        {
-          id: "full",
-          label: "Full (Dune Part Two (2024) \xB7 Director's Cut)",
-          render: (s) => {
-            if (!s.parsedTitle) return "";
-            const yearPart = s.parsedYear ? ` (${s.parsedYear})` : "";
-            const editionPart = s.editions.length > 0 ? ` \xB7 ${s.editions.join(" \xB7 ")}` : "";
-            return `${s.parsedTitle}${yearPart}${editionPart}`;
-          }
-        },
-        {
-          id: "emoji",
-          label: "Emoji (\u{1F3AC} Dune Part Two)",
-          render: (s) => s.parsedTitle ? `\u{1F3AC} ${s.parsedTitle}` : ""
-        }
-      ],
-      edition: [
-        {
-          id: "text",
-          label: "Text (Director's Cut)",
-          render: (s) => s.editions.join(" \xB7 ")
-        },
-        {
-          id: "bracket",
-          label: "Bracket ([Director's Cut])",
-          render: (s) => s.editions.length > 0 ? s.editions.map((e) => `[${e}]`).join("") : ""
-        },
-        {
-          id: "emoji",
-          label: "Emoji (\u{1F3AC} Director's Cut)",
-          render: (s) => s.editions.length > 0 ? `\u{1F3AC} ${s.editions.join(" \xB7 ")}` : ""
-        }
-      ],
-      resolution: [
-        {
-          id: "numbers",
-          label: "Numbers (2160p / 1080p)",
-          render: (s) => s.resolution !== "unknown" ? s.resolution : ""
-        },
-        {
-          id: "names",
-          label: "Names (4K / FHD / HD)",
-          render: (s) => RES_MAP_NAMES[s.resolution] ?? ""
-        },
-        {
-          id: "emoji",
-          label: "Emoji (\u{1F525} 4K)",
-          render: (s) => RES_MAP_EMOJI[s.resolution] ?? ""
-        }
-      ],
-      quality: [
-        {
-          id: "full",
-          label: "Full (BluRay Remux)",
-          render: (s) => s.sourceTag ?? ""
-        },
-        {
-          id: "short",
-          label: "Short (BR / RMX / WEB)",
-          render: (s) => {
-            if (!s.sourceTag) return "";
-            const map = {
-              BluRay: "BR",
-              Remux: "RMX",
-              "WEB-DL": "WEB",
-              WEBRip: "WRP",
-              HDTV: "HDTV",
-              DVDRip: "DVD",
-              CAM: "CAM",
-              TS: "TS"
-            };
-            return map[s.sourceTag] ?? s.sourceTag;
-          }
-        },
-        {
-          id: "tagged",
-          label: "Tagged ([BluRay])",
-          render: (s) => s.sourceTag ? `[${s.sourceTag}]` : ""
-        }
-      ],
-      hdr: [
-        {
-          id: "emoji",
-          label: "Emoji (\u{1F308} HDR / \u{1F31F} DV)",
-          render: (s) => renderHdr(s, "emoji")
-        },
-        {
-          id: "text",
-          label: "Text (HDR \xB7 DV)",
-          render: (s) => renderHdr(s, "text")
-        },
-        {
-          id: "bracket",
-          label: "Bracket ([HDR][DV])",
-          render: (s) => renderHdr(s, "bracket")
-        }
-      ],
-      codec: [
-        {
-          id: "modern",
-          label: "Modern (HEVC / AVC)",
-          render: (s) => {
-            if (!s.codec) return "";
-            const map = { h265: "HEVC", h264: "AVC", av1: "AV1", vp9: "VP9", mpeg2: "MPEG-2" };
-            return map[s.codec] ?? s.codec;
-          }
-        },
-        {
-          id: "encoder",
-          label: "Encoder (x265 / x264)",
-          render: (s) => {
-            if (!s.codec) return "";
-            const map = { h265: "x265", h264: "x264", av1: "AV1", vp9: "VP9", mpeg2: "MPEG-2" };
-            return map[s.codec] ?? s.codec;
-          }
-        },
-        {
-          id: "emoji",
-          label: "Emoji (\u{1F39E}\uFE0F HEVC)",
-          render: (s) => {
-            if (!s.codec) return "";
-            const map = { h265: "HEVC", h264: "AVC", av1: "AV1", vp9: "VP9", mpeg2: "MPEG-2" };
-            return `\u{1F39E}\uFE0F ${map[s.codec] ?? s.codec}`;
-          }
-        }
-      ],
-      audio: [
-        {
-          id: "text",
-          label: "Text (Atmos / DTS-HD)",
-          render: (s) => renderAudio(s)
-        },
-        {
-          id: "emoji",
-          label: "Emoji (\u{1F3A7} Atmos)",
-          render: (s) => {
-            const v = renderAudio(s);
-            return v ? `\u{1F3A7} ${v}` : "";
-          }
-        }
-      ],
-      channels: [
-        {
-          id: "number",
-          label: "Number (5.1 / 7.1)",
-          render: (s) => s.audioChannels ?? ""
-        },
-        {
-          id: "emoji",
-          label: "Emoji (\u{1F50A} 5.1)",
-          render: (s) => s.audioChannels ? `\u{1F50A} ${s.audioChannels}` : ""
-        }
-      ],
-      languages: [
-        {
-          id: "flags",
-          label: "Flags (\u{1F1FA}\u{1F1F8} \u{1F1EA}\u{1F1F8})",
-          render: (s) => s.languages.map(langToFlag).filter(Boolean).join(" ")
-        },
-        {
-          id: "codes",
-          label: "Codes (EN \xB7 ES)",
-          render: (s) => s.languages.map((l) => l.toUpperCase()).join(" \xB7 ")
-        },
-        {
-          id: "compact",
-          label: "Compact (\u{1F310} 3 langs)",
-          render: (s) => s.languages.length > 0 ? `\u{1F310} ${s.languages.length} lang${s.languages.length > 1 ? "s" : ""}` : ""
-        }
-      ],
-      sourceType: [
-        {
-          id: "emoji",
-          label: "Emoji (\u26A1 Debrid / \u{1F331} P2P)",
-          render: (s, ctx) => {
-            if (s.url?.startsWith("magnet:") || s.infoHash) {
-              if (s.assumedCached) return ctx.debridTag ? `\u2754 ${ctx.debridTag}` : "\u2754";
-              if (!s.cachedOnDebrid) return "\u{1F331}";
-              return ctx.debridTag ? `\u26A1 ${ctx.debridTag}` : "\u26A1";
-            }
-            if (s.nzbId) return "\u{1F4F0}";
-            return s.url ? "\u{1F4BB}" : "";
-          }
-        },
-        {
-          id: "text",
-          label: "Text ([Debrid] / [P2P])",
-          render: (s, ctx) => {
-            if (s.infoHash) {
-              if (s.assumedCached) return ctx.debridTag ? `[${ctx.debridTag}?]` : "[Debrid?]";
-              if (!s.cachedOnDebrid) return "[P2P]";
-              return ctx.debridTag ? `[${ctx.debridTag}]` : "[Debrid]";
-            }
-            if (s.nzbId) return "[Usenet]";
-            return s.url ? "[Web]" : "";
-          }
-        }
-      ],
-      cache: [
-        {
-          id: "emoji",
-          label: "Emoji (\u26A1 / \u2754 / \u23F3)",
-          render: (s, ctx) => {
-            if (!s.resolverId) return "";
-            if (s.assumedCached) return ctx.debridTag ? `\u2754 ${ctx.debridTag}` : "\u2754";
-            if (!s.cachedOnDebrid) return "\u23F3";
-            return ctx.debridTag ? `\u26A1 ${ctx.debridTag}` : "\u26A1";
-          }
-        },
-        {
-          id: "text",
-          // Stremio-style: "[RD+]" = verified cached, "[RD?]" = assumed (provider
-          // can't verify), "[RD ⏳]" = needs download. Shows which debrid + status.
-          label: "Text ([RD+] / [RD?] / [Download])",
-          render: (s, ctx) => {
-            if (!s.resolverId) return "";
-            if (s.assumedCached) return ctx.debridTag ? `[${ctx.debridTag}?]` : "[Cache?]";
-            if (s.cachedOnDebrid) return ctx.debridTag ? `[${ctx.debridTag}+]` : "[Cached]";
-            return ctx.debridTag ? `[${ctx.debridTag} \u23F3]` : "[Download]";
-          }
-        },
-        {
-          id: "name",
-          label: "Provider name (Real-Debrid)",
-          render: (s, ctx) => {
-            if (!s.resolverId || !ctx.debridName) return "";
-            if (s.assumedCached) return `${ctx.debridName} (unverified)`;
-            return s.cachedOnDebrid ? ctx.debridName : `${ctx.debridName} (download)`;
-          }
-        }
-      ],
-      size: [
-        {
-          id: "smart",
-          label: "Smart (4.5 GB)",
-          render: (s) => s.sizeBytes ? formatBytes(s.sizeBytes) : ""
-        },
-        {
-          id: "emoji",
-          label: "Emoji (\u{1F4E6} 4.5 GB)",
-          render: (s) => s.sizeBytes ? `\u{1F4E6} ${formatBytes(s.sizeBytes)}` : ""
-        },
-        {
-          id: "compact",
-          label: "Compact (4.5G)",
-          render: (s) => s.sizeBytes ? formatBytesCompact(s.sizeBytes) : ""
-        }
-      ],
-      seeders: [
-        {
-          id: "number",
-          label: "Number (245)",
-          render: (s) => s.seeders != null ? String(s.seeders) : ""
-        },
-        {
-          id: "emoji",
-          label: "Emoji (\u{1F464} 245)",
-          render: (s) => s.seeders != null ? `\u{1F464} ${s.seeders}` : ""
-        }
-      ],
-      releaseGroup: [
-        {
-          id: "text",
-          label: "Text (FLUX)",
-          render: (s) => s.releaseGroup ?? ""
-        },
-        {
-          id: "bracket",
-          label: "Bracket ([FLUX])",
-          render: (s) => s.releaseGroup ? `[${s.releaseGroup}]` : ""
-        },
-        {
-          id: "tagged",
-          label: "Tagged (\u{1F3F7}\uFE0F FLUX)",
-          render: (s) => s.releaseGroup ? `\u{1F3F7}\uFE0F ${s.releaseGroup}` : ""
-        }
-      ],
-      seasonEpisode: [
-        {
-          id: "full",
-          label: "Full (S01E05)",
-          render: (s) => renderSeasonEpisode(s, "full")
-        },
-        {
-          id: "short",
-          label: "Short (1x05)",
-          render: (s) => renderSeasonEpisode(s, "short")
-        },
-        {
-          id: "compact",
-          label: "Compact (s01\xB7e05)",
-          render: (s) => renderSeasonEpisode(s, "compact")
-        }
-      ],
-      episodeName: [
-        {
-          id: "plain",
-          label: "Plain (Pilot)",
-          render: (_s, ctx) => ctx.episodeName ?? ""
-        },
-        {
-          id: "bracket",
-          label: "Bracket ([Pilot])",
-          render: (_s, ctx) => ctx.episodeName ? `[${ctx.episodeName}]` : ""
-        },
-        {
-          id: "emoji",
-          label: "Emoji (\u{1F3AC} Pilot)",
-          render: (_s, ctx) => ctx.episodeName ? `\u{1F3AC} ${ctx.episodeName}` : ""
-        }
-      ],
-      pack: [
-        {
-          id: "bracket",
-          label: "Bracket ([Pack])",
-          render: (s) => renderPack(s, "bracket")
-        },
-        {
-          id: "emoji",
-          label: "Emoji (\u{1F4E6} Pack)",
-          render: (s) => renderPack(s, "emoji")
-        },
-        {
-          id: "short",
-          label: "Short ([S1 Pack])",
-          render: (s) => renderPack(s, "short")
-        }
-      ],
-      addon: [
-        {
-          id: "name",
-          label: "Name (Comet)",
-          render: (_s, ctx) => ctx.addonName ?? ""
-        },
-        {
-          id: "bracket",
-          label: "Bracket ([Comet])",
-          render: (_s, ctx) => ctx.addonName ? `[${ctx.addonName}]` : ""
-        },
-        {
-          id: "emoji",
-          label: "Emoji (\u{1F50D} Comet)",
-          render: (_s, ctx) => ctx.addonName ? `\u{1F50D} ${ctx.addonName}` : ""
-        }
-      ],
-      filename: [
-        {
-          id: "full",
-          label: "Full (full filename)",
-          render: (s) => extractFilename(s)
-        },
-        {
-          id: "truncated",
-          label: "Truncated (40 chars)",
-          render: (s) => {
-            const f = extractFilename(s);
-            return f.length > 40 ? f.slice(0, 37) + "\u2026" : f;
-          }
-        },
-        {
-          id: "emoji",
-          label: "Emoji (\u{1F4C1} filename)",
-          render: (s) => {
-            const f = extractFilename(s);
-            return f ? `\u{1F4C1} ${f}` : "";
-          }
-        }
-      ],
-      separator: [
-        { id: "dot", label: "Dot ( \xB7 )", render: () => "\xB7" },
-        { id: "pipe", label: "Pipe ( | )", render: () => "|" },
-        { id: "dash", label: "Dash ( \u2013 )", render: () => "\u2013" },
-        { id: "bullet", label: "Bullet ( \u2022 )", render: () => "\u2022" }
-      ],
-      newline: [{ id: "break", label: "New line", render: () => "\n" }]
-    };
-    HDR_FLAG_HDR102 = 1;
-    HDR_FLAG_DV2 = 2;
-    HDR_FLAG_HDR10_PLUS2 = 4;
-    HDR_FLAG_HLG2 = 8;
-    FLAG_MAP = {
-      en: "\u{1F1FA}\u{1F1F8}",
-      es: "\u{1F1EA}\u{1F1F8}",
-      fr: "\u{1F1EB}\u{1F1F7}",
-      de: "\u{1F1E9}\u{1F1EA}",
-      it: "\u{1F1EE}\u{1F1F9}",
-      pt: "\u{1F1F5}\u{1F1F9}",
-      ru: "\u{1F1F7}\u{1F1FA}",
-      ja: "\u{1F1EF}\u{1F1F5}",
-      ko: "\u{1F1F0}\u{1F1F7}",
-      zh: "\u{1F1E8}\u{1F1F3}",
-      hi: "\u{1F1EE}\u{1F1F3}",
-      ar: "\u{1F1F8}\u{1F1E6}",
-      multi: "\u{1F310}",
-      dual: "\u{1F3AD}"
-    };
-    DEFAULT_FORMATTER_CONFIG = {
-      title: {
-        separator: " ",
-        blocks: [
-          { category: "cache", style: "emoji" },
-          { category: "addon", style: "bracket" },
-          { category: "resolution", style: "names" },
-          { category: "seasonEpisode", style: "short" },
-          { category: "pack", style: "short" }
-        ]
-      },
-      subtitle: [
-        {
-          separator: " \xB7 ",
-          blocks: [{ category: "episodeName", style: "plain" }]
-        },
-        {
-          separator: " \xB7 ",
-          blocks: [
-            { category: "quality", style: "full" },
-            { category: "codec", style: "modern" },
-            { category: "hdr", style: "emoji" }
-          ]
-        },
-        {
-          separator: " \xB7 ",
-          blocks: [
-            { category: "audio", style: "text" },
-            { category: "channels", style: "number" },
-            { category: "languages", style: "flags" }
-          ]
-        },
-        {
-          separator: " \xB7 ",
-          blocks: [
-            { category: "size", style: "emoji" },
-            { category: "seeders", style: "emoji" },
-            { category: "releaseGroup", style: "tagged" }
-          ]
-        }
-      ]
-    };
-    PRESET_MINIMAL = {
-      title: {
-        separator: " ",
-        blocks: [
-          { category: "resolution", style: "names" },
-          { category: "seasonEpisode", style: "short" },
-          { category: "pack", style: "bracket" }
-        ]
-      },
-      subtitle: [
-        {
-          separator: " \xB7 ",
-          blocks: [
-            { category: "episodeName", style: "plain" },
-            { category: "quality", style: "short" },
-            { category: "size", style: "smart" },
-            { category: "languages", style: "codes" }
-          ]
-        }
-      ]
-    };
-    PRESET_PRISM = {
-      title: {
-        separator: " ",
-        blocks: [
-          { category: "resolution", style: "emoji" },
-          { category: "cache", style: "emoji" },
-          { category: "seasonEpisode", style: "short" }
-        ]
-      },
-      subtitle: [
-        {
-          separator: " ",
-          blocks: [
-            { category: "episodeName", style: "emoji" },
-            { category: "quality", style: "tagged" },
-            { category: "hdr", style: "emoji" },
-            { category: "audio", style: "emoji" }
-          ]
-        },
-        {
-          separator: " ",
-          blocks: [
-            { category: "size", style: "emoji" },
-            { category: "seeders", style: "emoji" },
-            { category: "addon", style: "emoji" }
-          ]
-        }
-      ]
-    };
-    PRESETS = {
-      default: DEFAULT_FORMATTER_CONFIG,
-      minimal: PRESET_MINIMAL,
-      prism: PRESET_PRISM
-    };
-  }
-});
-
 // ../zero_forge/src/pipeline.ts
 import { createHash as createHash4 } from "node:crypto";
 function dbg(message) {
@@ -8960,10 +8989,12 @@ async function syncNativeStreams(opts) {
     `Stage 1 search: ${rawCandidates.length} raw candidates (with infoHash: ${rawCandidates.filter((c) => c.infoHash).length}, with url: ${rawCandidates.filter((c) => c.url).length}, with nzb: ${rawCandidates.filter((c) => c.nzbId).length})`
   );
   const parsed = rawCandidates.map(parseCandidate);
-  const seGated = applySeasonEpisodeGate(parsed, query);
-  if (seGated.length !== parsed.length) {
+  const titled = applyTitleGate(parsed, query.title);
+  if (titled.length !== parsed.length) dbg(`Stage 2a title gate: ${parsed.length} \u2192 ${titled.length} (want "${query.title}")`);
+  const seGated = applySeasonEpisodeGate(titled, query);
+  if (seGated.length !== titled.length) {
     dbg(
-      `Stage 2a S/E gate: ${parsed.length} \u2192 ${seGated.length} (want ${query.kind}${query.season ? ` S${query.season}` : ""}${query.episode ? `E${query.episode}` : ""})`
+      `Stage 2b S/E gate: ${titled.length} \u2192 ${seGated.length} (want ${query.kind}${query.season ? ` S${query.season}` : ""}${query.episode ? `E${query.episode}` : ""})`
     );
   }
   const filtered = applyFilters(seGated, prefs);
@@ -8986,14 +9017,11 @@ async function syncNativeStreams(opts) {
   }) : sorted;
   const usenetResolvers = new Set(accounts.filter((a) => a.row.provider === "usenet").map((a) => a.row.id));
   const screened = usenetResolvers.size ? await screenUsenet(pinned, (s) => !!s.resolverId && usenetResolvers.has(s.resolverId)) : pinned;
-  const sourceNameById = new Map(sourceRows.map((r) => [r.id, r.name]));
-  const resolverProviderById = new Map(accounts.map((a) => [a.row.id, a.row.provider]));
   const rows = toRows(
     itemId,
     screened,
     formatter ?? DEFAULT_FORMATTER_CONFIG,
-    sourceNameById,
-    resolverProviderById,
+    labelLookups(sourceRows, accounts.map((a) => a.row)),
     episodeName
   );
   const tookSec = ((Date.now() - start) / 1e3).toFixed(1);
@@ -9012,9 +9040,11 @@ async function syncNativeStreams(opts) {
       `${title} \u2014 ${screened.length} streams in ${tookSec}s \xB7 sources: ${sourcesStr}${cachedPart}${assumedPart}`
     );
   } else {
-    const otherEpisodes = parsed.length - seGated.length;
+    const otherShows = parsed.length - titled.length;
+    const otherEpisodes = titled.length - seGated.length;
     const byPrefs = seGated.length - filtered.length;
     const dropped = [
+      otherShows > 0 ? `${otherShows} of another show` : null,
       otherEpisodes > 0 ? `${otherEpisodes} other episode${otherEpisodes === 1 ? "" : "s"}` : null,
       byPrefs > 0 ? `${byPrefs} filtered by your stream prefs` : null
     ].filter(Boolean).join(", ");
@@ -9221,25 +9251,16 @@ async function annotateAvailability(candidates, accounts) {
   if (rejected.size) logger2.info("streams", `Dropped ${annotated.length - kept.length} releases known to be broken`);
   return { resolved: [...direct, ...kept], perDebrid };
 }
-function toRows(itemId, streams, formatter, sourceNameById, resolverProviderById, episodeName) {
+function toRows(itemId, streams, formatter, lookups, episodeName) {
   return streams.map((s, i) => {
-    const addonName = sourceNameById.get(s.sourceId) ?? s.sourceType;
-    const provider = s.resolverId ? resolverProviderById.get(s.resolverId) : null;
-    const debridName = provider ? prettyProvider(provider) : null;
-    const debridTag = provider ? providerTag(provider) : null;
-    const { title, subtitle } = formatStream(s, formatter, {
-      addonName,
-      episodeName,
-      debridName,
-      debridTag
-    });
-    const finalName = title.trim() ? title : s.name;
-    const finalDescription = subtitle.trim() ? subtitle : s.description;
+    const facts = { stream: s, episodeName: episodeName ?? null };
+    const { name, description } = labelStream(facts, formatter, lookups);
     return {
       id: streamRowId(itemId, s),
       url: s.url || `native://${s.infoHash ?? s.nzbId ?? s.id}`,
-      name: finalName,
-      description: finalDescription,
+      name,
+      description,
+      facts,
       // Clean release name — kept distinct from the formatted name/description
       // so JIT resolve hands the resolver a sane label (the formatted one has
       // emoji/newlines that break usenet job submission).
@@ -9275,6 +9296,7 @@ var init_pipeline = __esm({
     init_store();
     init_log2();
     init_filter();
+    init_labels();
     init_parser2();
     init_resolvers();
     init_sort();
@@ -9740,8 +9762,8 @@ function isRelevant(meta, t) {
     if (dateCmp === "match" && studioHit) return true;
   }
   if (meta.contentType === "movies") {
-    const titleWords = words(meta.title);
-    const coverage = titleWords.length ? titleWords.filter((w) => hayWords.has(w)).length / titleWords.length : alnum(hay).includes(alnum(meta.title)) ? 1 : 0;
+    const titleWords2 = words(meta.title);
+    const coverage = titleWords2.length ? titleWords2.filter((w) => hayWords.has(w)).length / titleWords2.length : alnum(hay).includes(alnum(meta.title)) ? 1 : 0;
     if (coverage < 0.6) return false;
     return t.adult || studioHit;
   }
@@ -9758,8 +9780,8 @@ function fileNameMatchesMeta(meta, fileName) {
     const m = JAV_CODE.exec(meta.title);
     if (m && alnum(fileName).includes(alnum(`${m[1]}${m[2]}`))) return true;
   } else {
-    const titleWords = words(meta.title);
-    const titleHit = titleWords.length > 0 && titleWords.filter((w) => hayWords.has(w)).length / titleWords.length >= 0.5;
+    const titleWords2 = words(meta.title);
+    const titleHit = titleWords2.length > 0 && titleWords2.filter((w) => hayWords.has(w)).length / titleWords2.length >= 0.5;
     if (performerHit || studioHit || titleHit) return true;
   }
   return !TV_EPISODE_MARKER.test(fileName);
@@ -10584,6 +10606,20 @@ async function apijavCategories(baseUrl, opts = {}) {
   });
   return cats;
 }
+var APIJAV_ORIGIN_CDN = "surrit.mrstcdn.store";
+function toOriginCdn(url) {
+  try {
+    const u = new URL(url);
+    if (!/\.workers\.dev$/i.test(u.hostname)) return url;
+    if (!/^\/[0-9a-f-]{36}\//i.test(u.pathname)) return url;
+    u.hostname = APIJAV_ORIGIN_CDN;
+    u.protocol = "https:";
+    u.port = "";
+    return u.toString();
+  } catch {
+    return url;
+  }
+}
 function deobfuscate(obf, nonce) {
   const bin = Buffer.from(obf, "base64").toString("binary");
   let out = "";
@@ -10605,7 +10641,7 @@ function extractHlsVariants(html) {
   const seen = /* @__PURE__ */ new Set();
   const out = [];
   for (const s of sources) {
-    const url = s.obf ? deobfuscate(s.obf, nonce).trim() : "";
+    const url = s.obf ? toOriginCdn(deobfuscate(s.obf, nonce).trim()) : "";
     if (!/^https?:\/\/\S+\.m3u8/i.test(url) || seen.has(url)) continue;
     seen.add(url);
     const label = (s.label ?? "").trim();
@@ -10965,7 +11001,7 @@ async function rapidgatorResolve(id) {
 var manifest_default = {
   id: "zero.vault",
   name: "Vault",
-  version: "2.0.4",
+  version: "2.0.5",
   description: "A locked space of its own \u2014 catalog and search with ThePornDB metadata (Zilean / Torznab / Knaben / apiJAV / Rapidgator sources), played through the debrid service.",
   resources: [
     "catalog",
